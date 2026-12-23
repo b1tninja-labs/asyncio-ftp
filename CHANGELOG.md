@@ -4,8 +4,15 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 
 ## Unreleased
 
-Nothing yet. This repository is a shell: the public surface exists as typed stubs that raise
-`NotImplementedError`, and [ROADMAP.md](ROADMAP.md) lists what has to happen first.
+### Added
+
+- Reply parsing with multi-line framing (`parse_reply`, `read_reply`), EPSV and PASV parsing,
+  MLSD facts and `time-val` parsing.
+- `Client`: login, PWD, CWD, CDUP, SIZE, MDTM, FEAT, MLSD, LIST, streamed RETR, STOR from
+  bytes or (async) iterables, REST restarts, and explicit TLS with PBSZ 0 and PROT P.
+- `asyncio-ftp ls` command.
+- Tests run against a scripted local server in `tests/fakeserver.py`, with a test-only
+  certificate in `tests/data/`; nothing touches a real host.
 
 ## 0.0.0 - 2026-11-05
 

@@ -1,21 +1,106 @@
 """passive data connections: PASV and EPSV (RFC 959, RFC 2428).
 
-Every object in this module is a placeholder until the milestone named in ROADMAP.md lands. A
-stub raises instead of returning a plausible empty value: a protocol library that silently
-answers nothing is worse than one that refuses to answer.
+``parse_pasv`` reads the 227 reply of RFC 959 and ``parse_epsv`` reads the 229 reply of
+RFC 2428 section 3. Opening the connection is a separate step so the parsers stay pure.
 """
 
 from __future__ import annotations
 
+import asyncio
+import re
+import ssl
+from dataclasses import dataclass
+
 __all__ = [
+    "DataError",
+    "PassiveAddress",
+    "open_data_connection",
     "parse_epsv",
+    "parse_pasv",
 ]
 
 
-def parse_epsv(text: str) -> int:
-    """Pending behaviour defined by RFC 2428.
+class DataError(ValueError):
+    """A passive-mode reply could not be interpreted."""
 
-    Not implemented yet. See the ``data.parse_epsv()`` row in ROADMAP.md; this stub
-    raises on purpose so nothing downstream mistakes it for working code.
+
+@dataclass(frozen=True, slots=True)
+class PassiveAddress:
+    """The host and port a 227 reply named."""
+
+    host: str
+    port: int
+
+
+# RFC 959 gives "227 Entering Passive Mode (h1,h2,h3,h4,p1,p2)", but its own worked example
+# in section 5 prints the six numbers without parentheses, so both are read. Each number is
+# 0 to 255: errata 3039 corrects the grammar, which said 1 to 255 and so could not name 127.0.0.1.
+_PASV = re.compile(
+    r"(?<![\d,])(\d{1,3}),(\d{1,3}),(\d{1,3}),(\d{1,3}),(\d{1,3}),(\d{1,3})(?![\d,])"
+)
+
+
+def parse_pasv(text: str) -> PassiveAddress:
+    """Parse the text of a 227 reply into a host and port (RFC 959).
+
+    The port is ``p1 * 256 + p2``. A number above 255 or a port of zero raises ``DataError``.
     """
-    raise NotImplementedError("parse_epsv() is not implemented: RFC 2428")
+    # The last six-number group wins, so a banner containing digits cannot be mistaken for it.
+    found = list(_PASV.finditer(text))
+    if not found:
+        raise DataError(f"no h1,h2,h3,h4,p1,p2 in PASV reply: {text[:80]!r}")
+    numbers = [int(group) for group in found[-1].groups()]
+    if any(n > 255 for n in numbers):
+        raise DataError(f"PASV number out of range 0-255: {numbers}")
+    port = numbers[4] * 256 + numbers[5]
+    if port == 0:
+        raise DataError("PASV reply names port 0")
+    return PassiveAddress(".".join(str(n) for n in numbers[:4]), port)
+
+
+def parse_epsv(text: str) -> int:
+    """Parse the text of a 229 reply into a TCP port number (RFC 2428 section 3).
+
+    The text between the parentheses is ``<d><d><d><tcp-port><d>``: the first two fields blank
+    and the third the port, with ``<d>`` any ASCII character from 33 to 126 (section 2). The
+    host is not in the reply; the data connection goes to the control connection's address.
+    Raises ``DataError`` on anything else.
+    """
+    start = text.rfind("(")
+    end = text.rfind(")")
+    if start < 0 or end < start:
+        raise DataError(f"no parenthesised extended address in EPSV reply: {text[:80]!r}")
+    inner = text[start + 1 : end]
+    if len(inner) < 5:
+        raise DataError(f"EPSV address is too short: {inner!r}")
+    delimiter = inner[0]
+    if not 33 <= ord(delimiter) <= 126:
+        raise DataError(f"EPSV delimiter {delimiter!r} is outside ASCII 33-126")
+    fields = inner.split(delimiter)
+    if len(fields) != 5 or fields[0] != "" or fields[1] != "" or fields[2] != "" or fields[4] != "":
+        raise DataError(f"EPSV address is not <d><d><d><port><d>: {inner!r}")
+    digits = fields[3]
+    if not (digits.isascii() and digits.isdigit()):
+        raise DataError(f"EPSV port is not a decimal number: {digits!r}")
+    port = int(digits)
+    if not 1 <= port <= 65535:
+        raise DataError(f"EPSV port {port} is out of range")
+    return port
+
+
+async def open_data_connection(
+    host: str,
+    port: int,
+    *,
+    ssl_context: ssl.SSLContext | None = None,
+    server_hostname: str | None = None,
+    timeout: float = 30.0,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Connect to a passive data port, wrapping it in TLS when a context is given (RFC 4217)."""
+    async with asyncio.timeout(timeout):
+        return await asyncio.open_connection(
+            host,
+            port,
+            ssl=ssl_context,
+            server_hostname=(server_hostname or host) if ssl_context else None,
+        )

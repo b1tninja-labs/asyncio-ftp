@@ -22,9 +22,24 @@ drift apart within one release, and the document becomes useless exactly when it
 
 | Obligation | Spec | Status | Where | Milestone |
 |---|---|---|---|---|
-| `reply.parse_reply()` | RFC 959 | `[ ]` | `tests/test_obligations.py::test_parse_reply` (to be written) | M1 |
-| `data.parse_epsv()` | RFC 2428 | `[ ]` | `tests/test_obligations.py::test_parse_epsv` (to be written) | M2 |
-| `listing.parse_mlsd_line()` | RFC 3659 | `[ ]` | `tests/test_obligations.py::test_parse_mlsd_line` (to be written) | M3 |
+| `reply.parse_reply()` | RFC 959 | `[ok]` | `tests/test_obligations.py::test_parse_reply` | M1 |
+| `reply.read_reply()` | RFC 959 | `[ok]` | `tests/test_obligations.py::test_read_reply_from_stream`, `tests/test_obligations.py::test_read_reply_truncated_stream_is_a_connection_error` | M1 |
+| `data.parse_epsv()` | RFC 2428 | `[ok]` | `tests/test_obligations.py::test_parse_epsv` | M2 |
+| `data.parse_pasv()` | RFC 959 | `[ok]` | `tests/test_obligations.py::test_parse_pasv` | M2 |
+| `listing.parse_mlsd_line()` | RFC 3659 | `[ok]` | `tests/test_obligations.py::test_parse_mlsd_line` | M3 |
+| `listing.parse_time_val()` | RFC 3659 | `[ok]` | `tests/test_obligations.py::test_parse_time_val` | M3 |
+| `cl.control-login` greeting, USER and PASS, PWD, CWD, CDUP, QUIT | RFC 959 | `[ok]` | `tests/test_client.py::test_connect_login_pwd_cwd_quit`, `tests/test_client.py::test_multiline_greeting_and_user_without_password` | M1 |
+| `cl.no-injection` CR or LF in an argument is refused, PASS never echoed in an error | RFC 959 | `[ok]` | `tests/test_client.py::test_command_injection_is_refused`, `tests/test_client.py::test_failed_login_hides_password_in_error` | M1 |
+| `cl.passive` EPSV first, PASV on refusal, refusal remembered | RFC 2428 | `[ok]` | `tests/test_client.py::test_epsv_refused_falls_back_to_pasv_and_remembers` | M2 |
+| `cl.passive-peer` data connects to the control peer, not the address a 227 reply claims (library policy; RFC 2428 section 3 gives the EPSV case) | RFC 2428 | `[ok]` | `tests/test_client.py::test_pasv_host_claim_is_ignored_by_default` | M2 |
+| `cl.retr-stor` streamed RETR and STOR, one operation at a time on the control connection | RFC 959 | `[ok]` | `tests/test_client.py::test_retrieve_streams_large_file_in_chunks`, `tests/test_client.py::test_store_bytes_and_async_stream_and_restart`, `tests/test_client.py::test_operations_serialise_on_one_control_connection` | M2 |
+| `cl.list` LIST returned as raw lines, never parsed | RFC 959 | `[ok]` | `tests/test_client.py::test_mlsd_refused_when_feat_lacks_mlst` | M2 |
+| `cl.feat` FEAT parsing, SIZE and MDTM, an error reply to FEAT is not proof of absence | RFC 2389 | `[ok]` | `tests/test_client.py::test_features_size_mdtm`, `tests/test_client.py::test_feat_unsupported_is_not_proof_of_absence` | M3 |
+| `cl.mlsd` MLSD gated on the MLST feature | RFC 3659 | `[ok]` | `tests/test_client.py::test_mlsd_listing_over_epsv`, `tests/test_client.py::test_mlsd_refused_when_feat_lacks_mlst` | M3 |
+| `cl.rest` REST sent last before RETR or STOR, refused when REST STREAM is not advertised | RFC 3659 | `[ok]` | `tests/test_client.py::test_retrieve_restart_sends_rest_before_retr`, `tests/test_client.py::test_restart_refused_when_server_does_not_advertise_rest` | M3 |
+| `cl.auth-tls` AUTH TLS, PBSZ 0 and PROT P before login, TLS 1.2 floor, certificates verified | RFC 4217 | `[ok]` | `tests/test_tls.py::test_auth_tls_then_pbsz_prot_then_protected_transfer`, `tests/test_tls.py::test_untrusted_certificate_is_rejected`, `tests/test_tls.py::test_default_context_verifies_and_refuses_old_tls` | M4 |
+| `cl.tls-session-reuse` data connections resume the control connection's TLS session | RFC 4217 | `[ ]` | `tests/test_tls.py::test_data_connection_resumes_control_session` (to be written) | M4 |
+| `cl.cli-ls` `asyncio-ftp ls` | RFC 3659 | `[ok]` | `tests/test_cli.py::test_ls_prints_mlsd_entries`, `tests/test_cli.py::test_ls_falls_back_to_list_without_mlst` | M3 |
 
 ## 2. Milestones
 
@@ -54,11 +69,16 @@ the code existing. Coverage in `pyproject.toml` ratchets in the same commit.
 ## 5. Open questions
 
 - is active mode ever offered, given RFC 2577 on bounce attacks
-- does a server that fails FEAT get MLSD attempted anyway
+- Python's asyncio does not expose TLS session resumption for outgoing connections, so
+  servers that insist data connections reuse the control session (vsftpd's
+  `require_ssl_reuse`) cannot be served yet; see `cl.tls-session-reuse`
+- decided: a server that fails FEAT with 500 or 502 gets MLSD attempted anyway, because
+  RFC 2389 section 3.2 says extensions must be tested individually in that case; a server
+  that answers FEAT without MLST does not (`tests/test_client.py::test_feat_unsupported_is_not_proof_of_absence`)
 
 ## 6. Publication checklist
 
-- [ ] every `[ ]` row above either `[ok]` or moved to a named later milestone
+- [ ] every `[ ]` row above either `[ok]` or moved to a named later milestone (open: `cl.tls-session-reuse`)
 - [ ] `docs/research.md` claims re-verified and the dated ones either promoted or deleted
 - [ ] interoperability evidence recorded in `docs/` against a non-Python implementation
 - [ ] `tools/check_dist.py` proves the wheel ships the fixtures the README promises

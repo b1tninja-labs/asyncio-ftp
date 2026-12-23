@@ -5,10 +5,27 @@
      the badges stay commented out until the tag exists.
 -->
 
-**Pre-alpha shell.** The package surface, the obligation matrix and the CI gates exist.
-No protocol behaviour is implemented: every public function raises `NotImplementedError`,
-and the test suite records that rather than hiding it. Read
+**Pre-alpha.** The control connection, reply parsing, EPSV and PASV data connections,
+MLSD and LIST, RETR and STOR streaming, REST, FEAT and explicit TLS (RFC 4217) are implemented and tested
+against a local scripted server only. It has not met a real server yet, and one known gap
+(TLS session reuse on data connections) means some TLS-only servers will refuse it. Read
 [ROADMAP.md](ROADMAP.md) before depending on any of it.
+
+```python
+import asyncio
+from asyncio_ftp import Client, tls
+
+async def main():
+    async with Client("ftp.example.org", tls=tls.default_context()) as ftp:
+        await ftp.login()
+        for entry in await ftp.mlsd("/pub"):
+            print(entry.type, entry.size, entry.name)
+        async with ftp.retrieve("/pub/readme.txt") as download:
+            async for chunk in download:
+                ...
+
+asyncio.run(main())
+```
 
 asyncio-ftp -- FTP and FTPS client on asyncio
 
@@ -29,7 +46,7 @@ which is why the table below carries dates instead of adjectives.
 What this project intends to add:
 
 - control-connection reply parsing, multi-line replies included, as its own tested layer
-- passive data connections that ignore the address a server claims (RFC 2577 bounce guidance)
+- passive data connections that go to the control connection's address instead of the address a PASV reply claims (a library policy against redirection; RFC 2428 gives the same rule for EPSV)
 - FEAT-driven use of MLSD and REST rather than guessing from a banner
 
 ## Specification spine
@@ -58,7 +75,8 @@ document, which is the honest grain size for a plan. See [docs/rfc-map.md](docs/
 | Module | Responsibility |
 |---|---|
 | `reply` | the control reply grammar, single and multi-line (RFC 959) |
-| `control` | the control connection and command sequencing (RFC 959, RFC 2389) |
+| `control` | the control connection, command and reply, FEAT parsing (RFC 959, RFC 2389) |
+| `client` | `Client`: login, listings, streamed RETR and STOR, REST, TLS sequencing |
 | `data` | passive data connections: PASV and EPSV (RFC 959, RFC 2428) |
 | `listing` | MLST and MLSD facts (RFC 3659) |
 | `tls` | AUTH TLS, PBSZ and PROT (RFC 4217) |
