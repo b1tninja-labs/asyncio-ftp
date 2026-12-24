@@ -24,6 +24,13 @@ class FakeFTP:
     epsv: bool = True
     pasv_claim: str | None = None  # the host a PASV reply claims, if not 127.0.0.1
     multiline_greeting: bool = False
+    delay_notice: bool = False  # greet with "120" first, then "220" (RFC 959 section 5.2)
+    quit_reply: str = "221 bye"
+    final_reply: str = "226 transfer complete"  # what follows a transfer's data
+    stall_stor: bool = False  # accept STOR but never read the data
+    inject_after_auth: bytes = b""  # clear text sent right behind the 234 reply
+    release: asyncio.Event = field(default_factory=asyncio.Event)  # ends a stalled STOR
+    events: list[str] = field(default_factory=list)
     tls: ssl.SSLContext | None = None
     require_prot_p: bool = False
     log: list[str] = field(default_factory=list)
@@ -37,6 +44,7 @@ class FakeFTP:
         self.port = self._server.sockets[0].getsockname()[1]
 
     async def stop(self) -> None:
+        self.release.set()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -55,6 +63,8 @@ class FakeFTP:
         def say(text: str) -> None:
             writer.write(text.encode("utf-8") + b"\r\n")
 
+        if self.delay_notice:
+            say("120 service ready in 0 minutes")
         if self.multiline_greeting:
             say("220-Welcome")
             say("220 service ready")
@@ -64,16 +74,17 @@ class FakeFTP:
             raw = await reader.readline()
             if not raw:
                 return
-            line = raw.decode("utf-8").rstrip("\r\n")
+            line = raw.decode("utf-8", errors="surrogateescape").rstrip("\r\n")
             self.log.append(line)
             verb, _, arg = line.partition(" ")
             verb = verb.upper()
             if verb == "QUIT":
-                say("221 bye")
+                say(self.quit_reply)
                 await writer.drain()
                 return
             if verb == "AUTH" and self.tls is not None and arg.upper() == "TLS":
                 say("234 go ahead")
+                writer.write(self.inject_after_auth)
                 await writer.drain()
                 await writer.start_tls(self.tls)
                 state.secure = True
@@ -140,8 +151,9 @@ class FakeFTP:
         async def accepted(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
             await queue.put((r, w))
 
-        ctx = self.tls if state.prot_p else None
-        state.listener = await asyncio.start_server(accepted, "127.0.0.1", 0, ssl=ctx)
+        # The data listener is plain TCP: the handshake comes after the 150 reply (RFC 4217
+        # section 12.7), in ``_transfer``.
+        state.listener = await asyncio.start_server(accepted, "127.0.0.1", 0)
         port = state.listener.sockets[0].getsockname()[1]
         if verb == "EPSV":
             say(f"229 Entering Extended Passive Mode (|||{port}|)")
@@ -161,6 +173,9 @@ class FakeFTP:
         data_reader, data_writer = await state.queue.get()
         offset, state.rest = state.rest, 0
         try:
+            if state.prot_p and self.tls is not None:
+                await data_writer.start_tls(self.tls)
+                self.events.append("data tls after 150")
             if verb == "RETR":
                 data_writer.write(self.files[arg][offset:])
                 await data_writer.drain()
@@ -170,6 +185,8 @@ class FakeFTP:
             elif verb == "LIST":
                 data_writer.write("".join(line + "\r\n" for line in self.list_lines).encode())
                 await data_writer.drain()
+            elif self.stall_stor:
+                await self.release.wait()
             else:
                 self.stored[arg] = await data_reader.read(-1)
                 self.stor_offsets[arg] = offset
@@ -184,7 +201,7 @@ class FakeFTP:
                 state.listener.close()
                 state.listener = None
             state.queue = None
-        say("226 transfer complete")
+        say(self.final_reply)
 
 
 @dataclass

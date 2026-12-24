@@ -39,6 +39,19 @@ drift apart within one release, and the document becomes useless exactly when it
 | `cl.rest` REST sent last before RETR or STOR, refused when REST STREAM is not advertised | RFC 3659 | `[ok]` | `tests/test_client.py::test_retrieve_restart_sends_rest_before_retr`, `tests/test_client.py::test_restart_refused_when_server_does_not_advertise_rest` | M3 |
 | `cl.auth-tls` AUTH TLS, PBSZ 0 and PROT P before login, TLS 1.2 floor, certificates verified | RFC 4217 | `[ok]` | `tests/test_tls.py::test_auth_tls_then_pbsz_prot_then_protected_transfer`, `tests/test_tls.py::test_untrusted_certificate_is_rejected`, `tests/test_tls.py::test_default_context_verifies_and_refuses_old_tls` | M4 |
 | `cl.tls-session-reuse` data connections resume the control connection's TLS session | RFC 4217 | `[ ]` | `tests/test_tls.py::test_data_connection_resumes_control_session` (to be written) | M4 |
+| `cl.data-tls-after-150` the data connection's TLS handshake follows the 150 reply, not the TCP connect | RFC 4217 | `[ok]` | `tests/test_review_fixes.py::test_data_tls_handshake_follows_the_150_reply` | M4 |
+| `cl.tls-upgrade-clean` clear text buffered behind the 234 reply, or received during either handshake, aborts the connection | RFC 4217 | `[ok]` | `tests/test_review_fixes.py::test_clear_text_after_the_auth_reply_is_refused` | M4 |
+| `cl.control-desync` a timeout, cancellation or malformed reply drops the control connection; it is never reused one reply behind | RFC 959 | `[ok]` | `tests/test_review_fixes.py::test_timeout_drops_the_connection_instead_of_answering_with_a_stale_reply`, `tests/test_review_fixes.py::test_cancellation_drops_the_connection`, `tests/test_review_fixes.py::test_overlong_reply_line_drops_the_connection` | M1 |
+| `cl.reconnect` TYPE, FEAT, EPSV and TLS state are forgotten on a new control connection | RFC 959 | `[ok]` | `tests/test_review_fixes.py::test_reconnect_resends_type_and_forgets_features` | M1 |
+| `cl.store-abort` a failed or cancelled upload aborts the data connection instead of closing it as complete | RFC 959 | `[ok]` | `tests/test_review_fixes.py::test_failed_upload_aborts_the_data_connection_without_a_clean_close` | M2 |
+| `cl.data-timeouts` writes and closes on the data connection are bounded by the timeout | RFC 959 | `[ok]` | `tests/test_review_fixes.py::test_stalled_upload_times_out` | M2 |
+| `cl.retr-final-reply` the final reply of a download is checked even when the caller never asked for the empty read | RFC 959 | `[ok]` | `tests/test_review_fixes.py::test_final_error_after_exact_sized_reads_is_not_swallowed`, `tests/test_review_fixes.py::test_abandoning_a_download_early_is_not_an_error` | M2 |
+| `cl.reentrancy` a client call inside an open download raises instead of deadlocking | RFC 959 | `[ok]` | `tests/test_review_fixes.py::test_client_call_inside_retrieve_raises_instead_of_deadlocking` | M2 |
+| `cl.greeting-120` a 120 delay notice before the 220 greeting | RFC 959 | `[ok]` | `tests/test_review_fixes.py::test_greeting_120_then_220_connects` | M1 |
+| `cl.quit-close` a malformed reply to QUIT still closes the socket | RFC 959 | `[ok]` | `tests/test_review_fixes.py::test_close_survives_a_malformed_quit_reply` | M1 |
+| `cl.octets` names that are not UTF-8 are sent back byte for byte | RFC 3659 | `[ok]` | `tests/test_review_fixes.py::test_non_utf8_name_round_trips` | M3 |
+| `cl.cli-escape` `asyncio-ftp ls` prints control and format characters of server text as escapes | RFC 3659 | `[ok]` | `tests/test_review_fixes.py::test_ls_does_not_print_escape_sequences`, `tests/test_review_fixes.py::test_printable_escapes_controls_and_surrogates` | M3 |
+| `cl.tls-truncation` a protected download cut without close_notify is reported as truncated (asyncio hides the difference; `Download.received` is the workaround) | RFC 4217 | `[ ]` | `tests/test_tls.py::test_truncated_protected_download_is_detected`  (to be written) | M4 |
 | `cl.cli-ls` `asyncio-ftp ls` | RFC 3659 | `[ok]` | `tests/test_cli.py::test_ls_prints_mlsd_entries`, `tests/test_cli.py::test_ls_falls_back_to_list_without_mlst` | M3 |
 
 ## 2. Milestones
@@ -78,7 +91,7 @@ the code existing. Coverage in `pyproject.toml` ratchets in the same commit.
 
 ## 6. Publication checklist
 
-- [ ] every `[ ]` row above either `[ok]` or moved to a named later milestone (open: `cl.tls-session-reuse`)
+- [ ] every `[ ]` row above either `[ok]` or moved to a named later milestone (open: `cl.tls-session-reuse`, `cl.tls-truncation`)
 - [ ] `docs/research.md` claims re-verified and the dated ones either promoted or deleted
 - [ ] interoperability evidence recorded in `docs/` against a non-Python implementation
 - [ ] `tools/check_dist.py` proves the wheel ships the fixtures the README promises

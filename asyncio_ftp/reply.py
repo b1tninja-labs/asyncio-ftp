@@ -15,8 +15,10 @@ __all__ = [
     "Reply",
     "ReplyError",
     "decode_line",
+    "encode_line",
     "parse_reply",
     "read_reply",
+    "reader_buffered",
 ]
 
 # A single control line longer than this is refused rather than buffered without bound.
@@ -78,14 +80,27 @@ class Reply:
 
 
 def decode_line(raw: bytes) -> str:
-    """Decode one line: UTF-8 where valid, otherwise Latin-1 so no octet is ever lost.
+    """Decode one line as UTF-8, keeping every invalid octet as a lone surrogate.
 
-    RFC 3659 section 7 requires 8-bit clean control connections and recommends UTF-8.
+    RFC 3659 section 7 requires 8-bit clean control connections and recommends UTF-8. An octet
+    that is not valid UTF-8 becomes ``U+DC80..U+DCFF`` (``surrogateescape``), so a name read
+    from a listing is sent back byte for byte by ``encode_line``.
     """
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw.decode("latin-1")
+    return raw.decode("utf-8", errors="surrogateescape")
+
+
+def encode_line(text: str) -> bytes:
+    """The inverse of ``decode_line``: UTF-8, with escaped octets restored."""
+    return text.encode("utf-8", errors="surrogateescape")
+
+
+def reader_buffered(reader: asyncio.StreamReader) -> int:
+    """How many received bytes the reader holds that nobody has consumed yet.
+
+    A TLS upgrade must find this at zero: bytes buffered in clear text before the handshake
+    would otherwise be read afterwards as if they had been protected.
+    """
+    return len(reader._buffer)  # type: ignore[attr-defined]
 
 
 def _strip_eol(raw: bytes) -> bytes:

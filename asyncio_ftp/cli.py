@@ -36,6 +36,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def printable(text: str) -> str:
+    """``text`` with every control, format and unprintable character shown as an escape.
+
+    Names and replies come from the server. Printed raw, an ESC or C1 code could move the
+    cursor, retitle the window or forge further lines of output on the user's terminal.
+    """
+    return "".join(
+        ch if ch.isprintable() else f"\\x{ord(ch):02x}" if ord(ch) < 256 else f"\\u{ord(ch):04x}"
+        for ch in text
+    )
+
+
 async def _ls(args: argparse.Namespace) -> int:
     url = urlsplit(args.url)
     if url.scheme not in ("ftp", "ftps") or not url.hostname:
@@ -51,11 +63,11 @@ async def _ls(args: argparse.Namespace) -> int:
         try:
             for entry in await client.mlsd(path):
                 print(
-                    f"{entry.type or '?':5} {entry.size if entry.size is not None else '-':>12} {entry.name}"
+                    f"{printable(entry.type or '?'):5} {entry.size if entry.size is not None else '-':>12} {printable(entry.name)}"
                 )
         except NotSupportedError:
             for line in await client.list_lines(path):
-                print(line)
+                print(printable(line))
     return 0
 
 
@@ -64,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return asyncio.run(_ls(args))
     except Exception as error:
-        print(f"asyncio-ftp: {error}", file=sys.stderr)
+        print(f"asyncio-ftp: {printable(str(error))}", file=sys.stderr)
         return 1
 
 

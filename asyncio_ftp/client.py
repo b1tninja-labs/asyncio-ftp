@@ -17,9 +17,9 @@ from typing import Self
 
 from . import tls as tls_module
 from .control import Control, FTPError, error_for, parse_features
-from .data import open_data_connection, parse_epsv, parse_pasv
+from .data import open_data_connection, parse_epsv, parse_pasv, start_data_tls
 from .listing import MlsdEntry, parse_mlsd_line, parse_time_val
-from .reply import Reply, decode_line
+from .reply import Reply, ReplyError, decode_line
 
 __all__ = [
     "Client",
@@ -28,6 +28,8 @@ __all__ = [
 ]
 
 CHUNK = 65536
+# How many 120 delay notices a greeting may repeat before the client gives up on a 220.
+MAX_DELAY_NOTICES = 8
 
 
 class NotSupportedError(Exception):
@@ -85,12 +87,41 @@ class Client:
         self._protect_data = protect_data
         self._control: Control | None = None
         self._lock = asyncio.Lock()
+        self._owner: asyncio.Task[object] | None = None
+        self.greeting: Reply | None = None
+        self._reset_session()
+
+    def _reset_session(self) -> None:
+        """Forget everything learned on a previous control connection."""
         self._features: dict[str, str] | None = None
         self._feat_known = False
         self._epsv_refused = False
         self._type = ""
         self._data_context: ssl.SSLContext | None = None
-        self.greeting: Reply | None = None
+
+    # -- the one-operation-at-a-time lock ---------------------------------------------------
+
+    async def _acquire(self) -> None:
+        task = asyncio.current_task()
+        if task is not None and self._owner is task:
+            raise RuntimeError(
+                "a Client method was called while this task has a transfer open on the same "
+                "client; finish or leave the retrieve() block first"
+            )
+        await self._lock.acquire()
+        self._owner = task
+
+    def _release(self) -> None:
+        self._owner = None
+        self._lock.release()
+
+    @contextlib.asynccontextmanager
+    async def _exclusive(self) -> AsyncIterator[None]:
+        await self._acquire()
+        try:
+            yield
+        finally:
+            self._release()
 
     # -- lifecycle -------------------------------------------------------------------------
 
@@ -110,17 +141,33 @@ class Client:
     def control(self) -> Control:
         if self._control is None:
             raise RuntimeError("the client is not connected")
+        if self._control.dead:
+            raise RuntimeError(
+                "the control connection was dropped after an error; call connect() again"
+            )
         return self._control
 
     async def connect(self) -> Reply:
         """Open the control connection, read the 220 greeting, and secure it if asked."""
-        async with self._lock:
-            if self._control is not None:
+        async with self._exclusive():
+            if self._control is not None and not self._control.dead:
                 raise RuntimeError("the client is already connected")
+            # A new connection starts with the server's defaults: TYPE, FEAT and the TLS state
+            # learned on the old one say nothing about it.
+            self._control = None
+            self._reset_session()
             control, greeting = await Control.open(self.host, self.port, timeout=self.timeout)
-            if greeting.code != 220:
+            try:
+                # RFC 959 section 5.2: a 120 delay notice is followed by the 220 when ready.
+                for _ in range(MAX_DELAY_NOTICES):
+                    if greeting.code != 120:
+                        break
+                    greeting = await control.read()
+                if greeting.code != 220:
+                    raise error_for(greeting)
+            except BaseException:
                 control.abort()
-                raise error_for(greeting)
+                raise
             self._control = control
             self.greeting = greeting
             try:
@@ -152,15 +199,19 @@ class Client:
         self._control = None
 
     async def close(self) -> None:
-        """Say QUIT where possible, then close; never raises for a connection already gone."""
+        """Say QUIT where possible, then close; the socket is closed whatever the server answers."""
         control = self._control
         if control is None:
             return
-        async with self._lock:
+        async with self._exclusive():
             self._control = None
-            with contextlib.suppress(OSError, FTPError, TimeoutError, ConnectionError):
-                await control.expect("QUIT", (221,))
-            await control.close()
+            try:
+                if not control.dead:
+                    # A bad or missing reply to QUIT is not worth failing a close for.
+                    with contextlib.suppress(Exception):
+                        await control.expect("QUIT", (221,))
+            finally:
+                await control.close()
 
     # -- commands --------------------------------------------------------------------------
 
@@ -168,7 +219,7 @@ class Client:
         """USER then PASS; the default is anonymous login. A 332 account request raises ``FTPError``."""
         if password is None:
             password = "anonymous@"  # noqa: S105
-        async with self._lock:
+        async with self._exclusive():
             reply = await self.control.expect(f"USER {user}", (230, 331))
             if reply.code == 331:
                 reply = await self.control.expect(f"PASS {password}", (230,))
@@ -180,7 +231,7 @@ class Client:
         An error reply is not proof an extension is missing (RFC 2389 section 3.2), so
         ``feat_known`` stays false and callers fall back to trying the command.
         """
-        async with self._lock:
+        async with self._exclusive():
             return await self._load_features()
 
     async def _load_features(self) -> dict[str, str]:
@@ -203,21 +254,21 @@ class Client:
         return self._feat_known
 
     async def pwd(self) -> str:
-        async with self._lock:
+        async with self._exclusive():
             return _pathname(await self.control.expect("PWD", (257,)))
 
     async def cwd(self, path: str) -> None:
-        async with self._lock:
+        async with self._exclusive():
             await self.control.expect(f"CWD {path}", (250,))
 
     async def cdup(self) -> None:
         """CDUP. 250 is the code RFC 959 errata 4869 gives; 200 is accepted from older servers."""
-        async with self._lock:
+        async with self._exclusive():
             await self.control.expect("CDUP", (200, 250))
 
     async def size(self, path: str) -> int:
         """SIZE in image type, so the number is the octets a transfer would send (RFC 3659)."""
-        async with self._lock:
+        async with self._exclusive():
             await self._set_type("I")
             reply = await self.control.expect(f"SIZE {path}", (213,))
             text = reply.lines[0].strip()
@@ -227,7 +278,7 @@ class Client:
 
     async def mdtm(self, path: str) -> datetime:
         """Last modification time as an aware UTC datetime (RFC 3659 section 3)."""
-        async with self._lock:
+        async with self._exclusive():
             reply = await self.control.expect(f"MDTM {path}", (213,))
             return parse_time_val(reply.lines[0].strip())
 
@@ -260,13 +311,8 @@ class Client:
         """
         control = self.control
         host, port = await self._passive_address()
-        reader, writer = await open_data_connection(
-            host,
-            port,
-            ssl_context=self._data_context,
-            server_hostname=self.host,
-            timeout=self.timeout,
-        )
+        started = False
+        reader, writer = await open_data_connection(host, port, timeout=self.timeout)
         try:
             if offset:
                 await self._load_features()
@@ -274,10 +320,20 @@ class Client:
                     raise NotSupportedError("server did not advertise REST STREAM")
                 await control.expect(f"REST {offset}", (350,))
             reply = await control.command(command)
-            if not reply.preliminary:
+            started = reply.preliminary
+            if not started:
                 raise error_for(reply, command)
+            # The handshake follows the 150 reply, not the connect (RFC 4217 section 12.7).
+            if self._data_context is not None:
+                await start_data_tls(
+                    reader, writer, self._data_context, self.host, timeout=self.timeout
+                )
         except BaseException:
-            writer.close()
+            # The reply that follows the transfer is no longer in step, so drop the control
+            # connection too if the transfer had started; a refused command (no 1yz) leaves it.
+            writer.transport.abort()
+            if started:
+                self._drop()
             raise
         return reader, writer
 
@@ -290,11 +346,21 @@ class Client:
             raise error_for(reply)
         return reply
 
-    @staticmethod
-    async def _close_data(writer: asyncio.StreamWriter) -> None:
+    async def _close_data(self, writer: asyncio.StreamWriter) -> None:
+        """Close a data connection cleanly, but never wait on it longer than the timeout."""
         writer.close()
-        with contextlib.suppress(OSError, ssl.SSLError):
-            await writer.wait_closed()
+        try:
+            async with asyncio.timeout(self.timeout):
+                await writer.wait_closed()
+        except (OSError, ssl.SSLError):
+            pass
+        except TimeoutError:
+            writer.transport.abort()
+
+    async def _write(self, writer: asyncio.StreamWriter, chunk: bytes) -> None:
+        writer.write(chunk)
+        async with asyncio.timeout(self.timeout):
+            await writer.drain()
 
     # -- listings --------------------------------------------------------------------------
 
@@ -317,7 +383,7 @@ class Client:
         If FEAT was answered and does not list MLST, raises ``NotSupportedError`` without
         sending MLSD. If FEAT failed, MLSD is tried anyway, as RFC 2389 section 3.2 advises.
         """
-        async with self._lock:
+        async with self._exclusive():
             await self._load_features()
             if self._feat_known and "MLST" not in self._features_or_empty():
                 raise NotSupportedError("server did not advertise MLST")
@@ -326,7 +392,7 @@ class Client:
 
     async def list_lines(self, path: str | None = None) -> list[str]:
         """LIST output, one string per line. Its format is not defined, so it is not parsed."""
-        async with self._lock:
+        async with self._exclusive():
             return await self._read_lines(f"LIST {path}" if path else "LIST")
 
     # -- transfers -------------------------------------------------------------------------
@@ -347,27 +413,32 @@ class Client:
         *,
         offset: int = 0,
     ) -> Reply:
-        """Upload with STOR from bytes or an (async) iterable of chunks; ``offset`` is REST."""
+        """Upload with STOR from bytes or an (async) iterable of chunks; ``offset`` is REST.
+
+        If the source raises, the transfer times out or the task is cancelled, the data
+        connection is aborted without a clean close and the control connection is dropped (call
+        ``connect()`` again). The server decides what to do with the part it received; many keep
+        a partial file, which the caller must remove or resume.
+        """
         if offset < 0:
             raise ValueError("offset may not be negative")
-        async with self._lock:
+        async with self._exclusive():
             await self._set_type("I")
             reader, writer = await self._begin(f"STOR {path}", offset)
             del reader
             try:
                 if isinstance(source, bytes | bytearray | memoryview):
-                    writer.write(bytes(source))
-                    await writer.drain()
+                    await self._write(writer, bytes(source))
                 elif isinstance(source, AsyncIterable):
                     async for chunk in source:
-                        writer.write(chunk)
-                        await writer.drain()
+                        await self._write(writer, chunk)
                 else:
                     for chunk in source:
-                        writer.write(chunk)
-                        await writer.drain()
+                        await self._write(writer, chunk)
             except BaseException:
-                writer.close()
+                # Abort rather than close: a clean close (FIN, or a TLS close_notify) tells the
+                # server the file is complete. The server may still keep what it received.
+                writer.transport.abort()
                 self._drop()
                 raise
             await self._close_data(writer)
@@ -385,16 +456,18 @@ class Download:
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._eof = False
+        #: Octets handed to the caller so far.
+        self.received = 0
         self.final: Reply | None = None
 
     async def __aenter__(self) -> Self:
         client = self._client
-        await client._lock.acquire()
+        await client._acquire()
         try:
             await client._set_type("I")
             self._reader, self._writer = await client._begin(f"RETR {self._path}", self._offset)
         except BaseException:
-            client._lock.release()
+            client._release()
             raise
         return self
 
@@ -408,7 +481,12 @@ class Download:
         return chunk
 
     async def read(self, size: int = -1) -> bytes:
-        """Read up to ``size`` bytes (all, if negative); empty bytes means end of file."""
+        """Read up to ``size`` bytes (all, if negative); empty bytes means end of file.
+
+        With a protected data channel, a connection cut without a TLS close_notify looks like a
+        clean end to asyncio, so a truncated file cannot be told from a whole one by this
+        library; compare ``received`` with ``Client.size`` where the length matters.
+        """
         if self._reader is None:
             raise RuntimeError("the download is not open")
         if self._eof:
@@ -421,6 +499,7 @@ class Download:
             raise
         if size < 0 or not data:
             self._eof = True
+        self.received += len(data)
         return data
 
     async def __aexit__(
@@ -431,19 +510,37 @@ class Download:
     ) -> None:
         client = self._client
         try:
-            if self._writer is not None:
-                await client._close_data(self._writer)
-            if client._control is not None:
-                if exc_type is not None:
-                    client._drop()
-                elif self._eof:
+            if exc_type is not None:
+                if self._writer is not None:
+                    self._writer.transport.abort()
+                client._drop()
+            elif client._control is not None and not client._control.dead:
+                if not self._eof and await self._at_end():
+                    # The caller read exactly the length of the file and never asked for the
+                    # empty read: the transfer is complete, so its reply is checked like any.
+                    self._eof = True
+                if self._writer is not None:
+                    await client._close_data(self._writer)
+                if self._eof:
                     self.final = await client._finish()
                 else:
                     # Stopped early: the server owes a reply, usually 426 or 226; read it
                     # so the control connection stays in step, and do not treat it as an error.
                     try:
                         await client.control.read()
-                    except (OSError, TimeoutError, ConnectionError):
+                    except (OSError, TimeoutError, ReplyError):
                         client._drop()
+            elif self._writer is not None:
+                self._writer.transport.abort()
         finally:
-            client._lock.release()
+            client._release()
+
+    async def _at_end(self) -> bool:
+        """True if the data connection has nothing more to send (a one octet probe sees EOF)."""
+        if self._reader is None:
+            return False
+        try:
+            async with asyncio.timeout(self._client.timeout):
+                return not await self._reader.read(1)
+        except (OSError, TimeoutError):
+            return False

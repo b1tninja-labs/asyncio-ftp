@@ -11,12 +11,15 @@ import re
 import ssl
 from dataclasses import dataclass
 
+from .reply import reader_buffered
+
 __all__ = [
     "DataError",
     "PassiveAddress",
     "open_data_connection",
     "parse_epsv",
     "parse_pasv",
+    "start_data_tls",
 ]
 
 
@@ -89,18 +92,33 @@ def parse_epsv(text: str) -> int:
 
 
 async def open_data_connection(
-    host: str,
-    port: int,
-    *,
-    ssl_context: ssl.SSLContext | None = None,
-    server_hostname: str | None = None,
-    timeout: float = 30.0,
+    host: str, port: int, *, timeout: float = 30.0
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    """Connect to a passive data port, wrapping it in TLS when a context is given (RFC 4217)."""
+    """Connect to a passive data port in clear text.
+
+    TLS, when the data channel is protected, starts later with ``start_data_tls``: RFC 4217
+    section 12.7 has the client connect, send the transfer command, read the 150 reply, and only
+    then negotiate. A server that has not yet seen the command is not listening for a handshake.
+    """
     async with asyncio.timeout(timeout):
-        return await asyncio.open_connection(
-            host,
-            port,
-            ssl=ssl_context,
-            server_hostname=(server_hostname or host) if ssl_context else None,
-        )
+        return await asyncio.open_connection(host, port)
+
+
+async def start_data_tls(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    context: ssl.SSLContext,
+    server_hostname: str,
+    *,
+    timeout: float = 30.0,
+) -> None:
+    """Negotiate TLS on an open data connection, after the 150 reply (RFC 4217 section 12.7).
+
+    Raises ``DataError`` if clear text is buffered before or after the handshake.
+    """
+    if reader_buffered(reader):
+        raise DataError("data arrived before the TLS handshake on the data connection")
+    async with asyncio.timeout(timeout):
+        await writer.start_tls(context, server_hostname=server_hostname)
+    if reader_buffered(reader):
+        raise DataError("clear text arrived during the TLS handshake on the data connection")

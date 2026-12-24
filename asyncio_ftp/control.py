@@ -11,7 +11,7 @@ import asyncio
 import ssl
 from collections.abc import Iterable
 
-from .reply import Reply, read_reply
+from .reply import Reply, ReplyError, encode_line, read_reply, reader_buffered
 
 __all__ = [
     "Control",
@@ -81,6 +81,9 @@ class Control:
         self.writer = writer
         self.host = host
         self.timeout = timeout
+        # Set once the connection has been aborted. After a timeout, a cancellation or a
+        # malformed reply the stream may be one reply behind, so it is never reused.
+        self.dead = False
 
     @classmethod
     async def open(
@@ -90,12 +93,7 @@ class Control:
         async with asyncio.timeout(timeout):
             reader, writer = await asyncio.open_connection(host, port)
         control = cls(reader, writer, host, timeout)
-        try:
-            greeting = await control.read()
-        except BaseException:
-            control.abort()
-            raise
-        return control, greeting
+        return control, await control.read()
 
     @property
     def peer_host(self) -> str:
@@ -104,15 +102,29 @@ class Control:
         return str(peer[0]) if peer else self.host
 
     async def read(self) -> Reply:
-        async with asyncio.timeout(self.timeout):
-            return await read_reply(self.reader)
+        """Read one reply. Any failure, a timeout or cancellation included, aborts the connection."""
+        if self.dead:
+            raise ConnectionError("the control connection was aborted")
+        try:
+            async with asyncio.timeout(self.timeout):
+                return await read_reply(self.reader)
+        except BaseException:
+            self.abort()
+            raise
 
     async def send(self, command: str) -> None:
         if "\r" in command or "\n" in command:
             raise ValueError("a command line may not contain CR or LF")
-        self.writer.write(command.encode("utf-8") + b"\r\n")
-        async with asyncio.timeout(self.timeout):
-            await self.writer.drain()
+        data = encode_line(command) + b"\r\n"
+        if self.dead:
+            raise ConnectionError("the control connection was aborted")
+        try:
+            self.writer.write(data)
+            async with asyncio.timeout(self.timeout):
+                await self.writer.drain()
+        except BaseException:
+            self.abort()
+            raise
 
     async def command(self, command: str) -> Reply:
         """Send one command and return its first reply."""
@@ -128,13 +140,29 @@ class Control:
 
     async def start_tls(self, context: ssl.SSLContext, server_hostname: str | None = None) -> None:
         """Upgrade this connection to TLS in place, after a 234 reply to AUTH (RFC 4217)."""
-        async with asyncio.timeout(self.timeout):
-            await self.writer.start_tls(context, server_hostname=server_hostname or self.host)
+        # A server that sent more after its 234 reply, or an attacker on the path, could leave
+        # clear text in the buffer; it would be read after the handshake as if it were protected.
+        if reader_buffered(self.reader):
+            self.abort()
+            raise ReplyError("data followed the AUTH reply before the TLS handshake")
+        try:
+            async with asyncio.timeout(self.timeout):
+                await self.writer.start_tls(context, server_hostname=server_hostname or self.host)
+        except BaseException:
+            self.abort()
+            raise
+        if reader_buffered(self.reader):
+            self.abort()
+            raise ReplyError("clear text was received during the TLS handshake")
 
     def abort(self) -> None:
-        self.writer.close()
+        """Drop the connection at once: no close_notify, no waiting, buffered output discarded."""
+        self.dead = True
+        self.writer.transport.abort()
 
     async def close(self) -> None:
+        if self.dead:
+            return
         self.writer.close()
         try:
             async with asyncio.timeout(self.timeout):

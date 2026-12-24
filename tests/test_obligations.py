@@ -9,7 +9,7 @@ import pytest
 
 from asyncio_ftp.data import DataError, parse_epsv, parse_pasv
 from asyncio_ftp.listing import ListingError, parse_mlsd_line, parse_time_val
-from asyncio_ftp.reply import ReplyError, parse_reply, read_reply
+from asyncio_ftp.reply import ReplyError, encode_line, parse_reply, read_reply
 
 # -- reply.parse_reply (RFC 959 section 4.2) ------------------------------------------------
 
@@ -76,9 +76,11 @@ def test_parse_reply_classes_and_8bit_text():
     assert parse_reply([b"331 pw"]).intermediate
     assert parse_reply([b"421 bye"]).transient
     assert parse_reply([b"550 no"]).permanent
-    # UTF-8 where valid, Latin-1 otherwise: no octet is lost or raises.
+    # UTF-8 where valid; an invalid octet is kept as a lone surrogate, so none is lost.
     assert parse_reply(["250 caf\u00e9".encode()]).text == "250 caf\u00e9"[4:]
-    assert parse_reply([b"250 caf\xe9"]).text == "caf\u00e9"
+    escaped = parse_reply([b"250 caf\xe9"]).text
+    assert escaped == "caf\udce9"
+    assert encode_line(escaped) == b"caf\xe9"
     # A bare closing code with no text is tolerated.
     assert parse_reply([b"211-a", b"211"]).lines == ("a", "")
 
