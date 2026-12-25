@@ -7,8 +7,9 @@
 
 **Pre-alpha.** The control connection, reply parsing, EPSV and PASV data connections,
 MLSD and LIST, RETR and STOR streaming, REST, FEAT and explicit TLS (RFC 4217) are implemented and tested
-against a local scripted server only. It has not met a real server yet, and one known gap
-(TLS session reuse on data connections) means some TLS-only servers will refuse it. Read
+against a local scripted server only. It has not met a real server yet, and two known gaps
+(TLS session reuse on data connections, which some TLS-only servers require, and detecting a protected
+download cut without close_notify). Read
 [ROADMAP.md](ROADMAP.md) before depending on any of it.
 
 ```python

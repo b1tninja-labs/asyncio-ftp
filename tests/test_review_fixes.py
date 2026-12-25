@@ -9,12 +9,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ssl
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 
 import pytest
 
 from asyncio_ftp import Client, PermanentError
 from asyncio_ftp.cli import main, printable
+from asyncio_ftp.data import DataError, start_data_tls
 from asyncio_ftp.reply import ReplyError
 from tests.fakeserver import FakeFTP, running
 from tests.test_tls import client_context, server_context
@@ -229,8 +231,11 @@ async def test_stalled_upload_times_out():
         client = Client("127.0.0.1", server.port, timeout=0.5)
         await client.connect()
         await client.login("guest")
+        started = time.monotonic()
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(client.store("f", endless()), 20)
+        # The client's own 0.5 s timeout fired, not the 20 s guard around the call.
+        assert time.monotonic() - started < 5
         assert client._control is None
 
 
@@ -377,3 +382,72 @@ async def test_close_waits_for_a_connect_in_progress():
         await client.close()
         await connecting
         assert client._control is None
+
+
+# -- stronger checks for rows the mutation audit found weak ------------------------------------
+
+
+async def test_close_closes_the_socket_after_an_error_reply_to_quit():
+    server = FakeFTP(quit_reply="500 no")
+    async with running(server):
+        client = Client("127.0.0.1", server.port, timeout=3.0)
+        await client.connect()
+        control = client.control
+        await client.close()
+        assert not control.dead  # not a framing error: only close() can have closed it
+        assert control.writer.is_closing()
+
+
+async def test_early_abandon_ignores_the_owed_reply_whatever_its_code():
+    server = FakeFTP(files={"f": b"x" * 500_000}, final_reply="426 transfer aborted")
+    async with running(server), Client("127.0.0.1", server.port, timeout=3.0) as client:
+        await client.login("guest")
+        async with client.retrieve("f") as download:
+            assert await download.read(10) == b"x" * 10
+        assert download.final is None
+        assert await client.size("f") == 500_000
+
+
+async def test_dead_control_refuses_reads_and_writes():
+    server = FakeFTP()
+    async with running(server):
+        client = Client("127.0.0.1", server.port, timeout=3.0)
+        await client.connect()
+        control = client.control
+        control.abort()
+        with pytest.raises(ConnectionError):
+            await control.read()
+        with pytest.raises(ConnectionError):
+            await control.send("NOOP")
+
+
+async def test_data_tls_refuses_clear_text_buffered_before_the_handshake():
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"226 forged\r\n")
+    with pytest.raises(DataError):
+        await start_data_tls(reader, None, client_context(), "localhost")
+
+
+async def test_ls_list_fallback_escapes_control_characters(capsys):
+    server = FakeFTP(features=["SIZE"], list_lines=["-rw-r--r-- 1 u g 3 Jan 1 a\x1b[2Jb"])
+    async with running(server):
+        code = await asyncio.to_thread(main, ["ls", f"ftp://guest@127.0.0.1:{server.port}/"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "\x1b" not in out
+    assert "a\\x1b[2Jb" in out
+
+
+async def test_reconnect_retries_epsv_and_forgets_the_protected_data_context():
+    server = FakeFTP(epsv=False)
+    async with running(server):
+        client = Client("127.0.0.1", server.port, timeout=3.0)
+        await client.connect()
+        await client.login("guest")
+        await client.mlsd()
+        client.control.abort()
+        await client.connect()
+        await client.login("guest")
+        await client.mlsd()
+        await client.close()
+    assert server.log.count("EPSV") == 2
