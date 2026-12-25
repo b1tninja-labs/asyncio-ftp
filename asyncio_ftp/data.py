@@ -114,11 +114,11 @@ async def start_data_tls(
 ) -> None:
     """Negotiate TLS on an open data connection, after the 150 reply (RFC 4217 section 12.7).
 
-    Raises ``DataError`` if clear text is buffered before or after the handshake.
+    Raises ``DataError`` if clear text is buffered before the handshake. There is no check
+    afterwards: the server may send protected data at once, and with TLS 1.2 the first record can
+    be decrypted before this returns. Bytes that arrive mid-handshake go to the TLS layer.
     """
     if reader_buffered(reader):
         raise DataError("data arrived before the TLS handshake on the data connection")
     async with asyncio.timeout(timeout):
         await writer.start_tls(context, server_hostname=server_hostname)
-    if reader_buffered(reader):
-        raise DataError("clear text arrived during the TLS handshake on the data connection")

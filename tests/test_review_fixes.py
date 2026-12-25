@@ -72,6 +72,23 @@ async def test_data_tls_handshake_follows_the_150_reply():
     assert server.stored["g"] == b"up"
 
 
+async def test_protected_download_works_when_server_sends_at_once_under_tls12():
+    """TLS 1.2 can decrypt the first record before the handshake returns; that is not injection."""
+    server_ctx = server_context()
+    server_ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    client_ctx = client_context()
+    client_ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    server = FakeFTP(tls=server_ctx, require_prot_p=True, files={"f": b"x" * 100})
+    async with (
+        running(server),
+        Client("127.0.0.1", server.port, tls=client_ctx, timeout=3.0) as client,
+    ):
+        await client.login("alice", "secret")
+        for _ in range(20):
+            async with client.retrieve("f") as download:
+                assert await download.read() == b"x" * 100
+
+
 # -- 2: clear text behind the 234 reply -------------------------------------------------------
 
 
