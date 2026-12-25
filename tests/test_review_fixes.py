@@ -341,3 +341,39 @@ async def test_client_call_inside_retrieve_raises_instead_of_deadlocking():
                 await asyncio.wait_for(client.size("f"), 2)
             assert await download.read() == b"abc"
         assert await client.size("f") == 3
+
+
+# -- review round 2: cancellation while finishing a transfer, and close() racing connect() -----
+
+
+async def test_cancel_while_finishing_a_download_drops_the_connection():
+    server = FakeFTP(files={"f": b"01234"}, data_hold=0.5)
+    async with running(server):
+        client = Client("127.0.0.1", server.port, timeout=5.0)
+        await client.connect()
+        await client.login("guest")
+
+        async def read_exactly_then_leave() -> None:
+            async with client.retrieve("f") as download:
+                assert await download.read(5) == b"01234"
+
+        task = asyncio.create_task(read_exactly_then_leave())
+        await asyncio.sleep(0.2)  # the exit is now waiting for the data connection to end
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert client._control is None
+        with pytest.raises(RuntimeError):
+            await client.pwd()
+        await client.close()
+
+
+async def test_close_waits_for_a_connect_in_progress():
+    server = FakeFTP(delay_notice=True)
+    async with running(server):
+        client = Client("127.0.0.1", server.port, timeout=3.0)
+        connecting = asyncio.create_task(client.connect())
+        await asyncio.sleep(0)
+        await client.close()
+        await connecting
+        assert client._control is None

@@ -200,10 +200,12 @@ class Client:
 
     async def close(self) -> None:
         """Say QUIT where possible, then close; the socket is closed whatever the server answers."""
-        control = self._control
-        if control is None:
-            return
+        # Take the lock first, so a close() that races a connect() waits for it and closes
+        # what it opened, rather than seeing no connection yet and returning.
         async with self._exclusive():
+            control = self._control
+            if control is None:
+                return
             self._control = None
             try:
                 if not control.dead:
@@ -340,6 +342,22 @@ class Client:
     def _features_or_empty(self) -> dict[str, str]:
         return self._features or {}
 
+    async def _complete(self, writer: asyncio.StreamWriter) -> Reply:
+        """Close the data connection and read the transfer's final reply.
+
+        Cancellation or a transport failure here leaves that reply unread, so the data socket is
+        aborted and the control connection dropped; an error reply leaves both in step.
+        """
+        try:
+            await self._close_data(writer)
+            return await self._finish()
+        except FTPError:
+            raise
+        except BaseException:
+            writer.transport.abort()
+            self._drop()
+            raise
+
     async def _finish(self) -> Reply:
         reply = await self.control.read()
         if not reply.completion:
@@ -369,11 +387,10 @@ class Client:
         try:
             data = await asyncio.wait_for(reader.read(-1), self.timeout)
         except BaseException:
+            writer.transport.abort()
             self._drop()
             raise
-        finally:
-            await self._close_data(writer)
-        await self._finish()
+        await self._complete(writer)
         lines = [decode_line(raw.rstrip(b"\r")) for raw in data.split(b"\n")]
         return [line for line in lines if line]
 
@@ -441,8 +458,7 @@ class Client:
                 writer.transport.abort()
                 self._drop()
                 raise
-            await self._close_data(writer)
-            return await self._finish()
+            return await self._complete(writer)
 
 
 class Download:
@@ -519,11 +535,11 @@ class Download:
                     # The caller read exactly the length of the file and never asked for the
                     # empty read: the transfer is complete, so its reply is checked like any.
                     self._eof = True
-                if self._writer is not None:
-                    await client._close_data(self._writer)
-                if self._eof:
-                    self.final = await client._finish()
+                if self._eof and self._writer is not None:
+                    self.final = await client._complete(self._writer)
                 else:
+                    if self._writer is not None:
+                        await client._close_data(self._writer)
                     # Stopped early: the server owes a reply, usually 426 or 226; read it
                     # so the control connection stays in step, and do not treat it as an error.
                     try:
@@ -532,6 +548,14 @@ class Download:
                         client._drop()
             elif self._writer is not None:
                 self._writer.transport.abort()
+        except FTPError:
+            raise
+        except BaseException:
+            # Cancelled between the data close and the final reply: nothing is in step.
+            if self._writer is not None:
+                self._writer.transport.abort()
+            client._drop()
+            raise
         finally:
             client._release()
 

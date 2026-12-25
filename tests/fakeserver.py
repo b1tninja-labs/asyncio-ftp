@@ -27,6 +27,7 @@ class FakeFTP:
     delay_notice: bool = False  # greet with "120" first, then "220" (RFC 959 section 5.2)
     quit_reply: str = "221 bye"
     final_reply: str = "226 transfer complete"  # what follows a transfer's data
+    data_hold: float = 0.0  # seconds a RETR keeps its data connection open after the data
     stall_stor: bool = False  # accept STOR but never read the data
     inject_after_auth: bytes = b""  # clear text sent right behind the 234 reply
     release: asyncio.Event = field(default_factory=asyncio.Event)  # ends a stalled STOR
@@ -179,6 +180,7 @@ class FakeFTP:
             if verb == "RETR":
                 data_writer.write(self.files[arg][offset:])
                 await data_writer.drain()
+                await asyncio.sleep(self.data_hold)
             elif verb == "MLSD":
                 data_writer.write("".join(line + "\r\n" for line in self.mlsd_lines).encode())
                 await data_writer.drain()
